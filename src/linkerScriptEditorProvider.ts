@@ -1,5 +1,6 @@
 import { randomBytes } from "crypto";
 import * as vscode from "vscode";
+import { parseElf } from "./core/elf";
 import { HostMessage } from "./shared/messages";
 
 interface Session {
@@ -59,11 +60,22 @@ export class LinkerScriptEditorProvider implements vscode.CustomTextEditorProvid
       if (e.document.uri.toString() === document.uri.toString()) postUpdate();
     });
 
+    const elf = new LinkedElf(this.context, document.uri, (m) => postMessage(panel, m));
+
     let saving = false;
     const messageSub = panel.webview.onDidReceiveMessage(async (message: unknown) => {
       if (!message || typeof message !== "object" || !("type" in message)) return;
       if (message.type === "ready") {
         postUpdate();
+        await elf.restore();
+        return;
+      }
+      if (message.type === "choose-elf") {
+        await elf.choose();
+        return;
+      }
+      if (message.type === "clear-elf") {
+        await elf.link(undefined);
         return;
       }
       if (message.type === "save" && "text" in message && typeof message.text === "string" &&
@@ -92,10 +104,82 @@ export class LinkerScriptEditorProvider implements vscode.CustomTextEditorProvid
     panel.onDidDispose(() => {
       changeSub.dispose();
       messageSub.dispose();
+      elf.dispose();
       LinkerScriptEditorProvider.sessions.delete(session);
     });
 
     postUpdate();
+  }
+}
+
+/**
+ * The build output (ELF) linked to one linker script, remembered per script in
+ * workspace state and re-read whenever it's rebuilt, so the Studio view can
+ * count the code/data the script alone can't size.
+ */
+class LinkedElf {
+  private watcher: vscode.Disposable | undefined;
+  private reloadTimer: ReturnType<typeof setTimeout> | undefined;
+  private readonly key: string;
+
+  constructor(private readonly context: vscode.ExtensionContext, private readonly scriptUri: vscode.Uri, private readonly post: (m: HostMessage) => void) {
+    this.key = `linkerScriptStudio.elf:${scriptUri.toString()}`;
+  }
+
+  async restore(): Promise<void> {
+    const stored = this.context.workspaceState.get<string>(this.key);
+    await this.link(stored ? vscode.Uri.parse(stored) : undefined, false);
+  }
+
+  async choose(): Promise<void> {
+    const stored = this.context.workspaceState.get<string>(this.key);
+    const picked = await vscode.window.showOpenDialog({
+      defaultUri: stored ? vscode.Uri.parse(stored) : vscode.Uri.joinPath(this.scriptUri, ".."),
+      canSelectMany: false,
+      openLabel: "Use for memory usage",
+      title: "Choose the ELF this linker script builds",
+      filters: { "ELF executables": ["elf", "axf", "out"], "All files": ["*"] },
+    });
+    if (picked?.[0]) await this.link(picked[0]);
+  }
+
+  async link(uri: vscode.Uri | undefined, persist = true): Promise<void> {
+    this.disposeWatcher();
+    if (persist) await this.context.workspaceState.update(this.key, uri?.toString());
+    if (!uri) {
+      this.post({ type: "elf", elf: null });
+      return;
+    }
+    const fileName = uri.path.split("/").pop() ?? uri.path;
+    const watcher = vscode.workspace.createFileSystemWatcher(new vscode.RelativePattern(vscode.Uri.joinPath(uri, ".."), fileName));
+    // A linker writes its output in several chunks; wait for it to settle.
+    const scheduleReload = () => {
+      if (this.reloadTimer) clearTimeout(this.reloadTimer);
+      this.reloadTimer = setTimeout(() => void this.send(uri, fileName), 300);
+    };
+    this.watcher = vscode.Disposable.from(watcher, watcher.onDidChange(scheduleReload), watcher.onDidCreate(scheduleReload));
+    await this.send(uri, fileName);
+  }
+
+  dispose(): void {
+    this.disposeWatcher();
+  }
+
+  private disposeWatcher(): void {
+    if (this.reloadTimer) clearTimeout(this.reloadTimer);
+    this.reloadTimer = undefined;
+    this.watcher?.dispose();
+    this.watcher = undefined;
+  }
+
+  private async send(uri: vscode.Uri, fileName: string): Promise<void> {
+    try {
+      const [bytes, stat] = await Promise.all([vscode.workspace.fs.readFile(uri), vscode.workspace.fs.stat(uri)]);
+      const { sections } = parseElf(bytes);
+      this.post({ type: "elf", elf: { path: uri.fsPath, fileName, mtime: stat.mtime, sections } });
+    } catch (error) {
+      this.post({ type: "elf", elf: null, error: `Couldn't read ${fileName}: ${error instanceof Error ? error.message : String(error)}` });
+    }
   }
 }
 

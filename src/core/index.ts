@@ -6,3 +6,5 @@ export * from "./edits";
 export * from "./validate";
 export * from "./expr";
 export * from "./stackHeap";
+export * from "./elf";
+export * from "./occupancy";

@@ -9,8 +9,11 @@
  * delete, undo/redo, and the Studio/Text toggle are all in-webview state.
  * The host's only jobs are (1) telling the webview when the underlying
  * document changed outside of it, and (2) writing the webview's draft back
- * to the document and disk on an explicit Save.
+ * to the document and disk on an explicit Save, and (3) reading the build's
+ * ELF output (the webview can't touch the file system) so the Studio view
+ * can count code/data sizes the linker script itself can't know.
  */
+import type { ElfSection } from "../core/elf";
 
 export interface HostUpdateMessage {
   type: "update";
@@ -24,7 +27,21 @@ export interface HostSaveResultMessage {
   error?: string;
 }
 
-export type HostMessage = HostUpdateMessage | HostSaveResultMessage;
+/** The ELF linked to this script for region-occupancy figures, or null when none is linked. Re-sent whenever the file is rebuilt. */
+export interface HostElfMessage {
+  type: "elf";
+  elf: {
+    path: string;
+    fileName: string;
+    /** Last-modified time, ms since epoch. */
+    mtime: number;
+    sections: ElfSection[];
+  } | null;
+  /** Set when the linked file couldn't be read or parsed; elf is null then. */
+  error?: string;
+}
+
+export type HostMessage = HostUpdateMessage | HostSaveResultMessage | HostElfMessage;
 
 export interface WebviewReadyMessage {
   type: "ready";
@@ -36,4 +53,14 @@ export interface WebviewSaveMessage {
   baseText: string;
 }
 
-export type WebviewMessage = WebviewReadyMessage | WebviewSaveMessage;
+/** Ask the host to show a file picker for the build's ELF output. */
+export interface WebviewChooseElfMessage {
+  type: "choose-elf";
+}
+
+/** Forget the linked ELF. */
+export interface WebviewClearElfMessage {
+  type: "clear-elf";
+}
+
+export type WebviewMessage = WebviewReadyMessage | WebviewSaveMessage | WebviewChooseElfMessage | WebviewClearElfMessage;

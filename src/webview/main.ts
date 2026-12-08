@@ -24,7 +24,8 @@ import {
   addSharedMemoryRegion,
 } from "../core/edits";
 import { RegionStackHeapUsage, StackHeapField, detectStackHeap, summarizeRegionStackHeap, updateStackHeapSize } from "../core/stackHeap";
-import { HostMessage, WebviewMessage } from "../shared/messages";
+import { computeRegionOccupancy } from "../core/occupancy";
+import { HostElfMessage, HostMessage, WebviewMessage } from "../shared/messages";
 
 declare function acquireVsCodeApi(): { postMessage(message: unknown): void; setState(s: unknown): void; getState(): unknown };
 const vscode = acquireVsCodeApi();
@@ -64,6 +65,11 @@ const expandedSections = new Set<string>();
 // stack/heap, then to the first region.
 let selectedRegionName: string | null = null;
 
+// The build output linked to this script (sent by the host, which can read
+// files), used to count code/data in each region; null when none is linked.
+let linkedElf: HostElfMessage["elf"] = null;
+let linkedElfError: string | undefined;
+
 const root = document.getElementById("root")!;
 
 function isDirty(): boolean {
@@ -79,6 +85,12 @@ function reparse(): void {
 
 window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
   const msg = event.data;
+  if (msg.type === "elf") {
+    linkedElf = msg.elf;
+    linkedElfError = msg.error;
+    if (receivedFirstUpdate) render();
+    return;
+  }
   if (msg.type === "save-result") {
     if (pendingSave !== msg.text) return;
     pendingSave = null;
@@ -532,62 +544,131 @@ function renderMemorySection(model: LinkerScript): HTMLElement {
   return section;
 }
 
-/** Stack/heap reserved in the selected region, against that region's size. */
+function formatPercent(bytes: number, size: number | undefined): string {
+  if (!size || size <= 0) return "";
+  const pct = (bytes / size) * 100;
+  return ` · ${pct > 0 && pct < 0.01 ? "<0.01" : pct < 1 ? pct.toFixed(2) : pct.toFixed(1)}%`;
+}
+
+/** Usage bar for one region: segments in order, with "used / size" overlaid. */
+function renderUsageBar(parts: [string, number, string][], used: number, size: number): HTMLElement {
+  const bar = el("div", "stack-heap-bar region-usage-bar");
+  bar.setAttribute("aria-label", `${formatSize(used)} of ${formatSize(size)} used`);
+  for (const [label, bytes, color] of parts) {
+    if (bytes <= 0) continue;
+    const seg = el("div", "stack-heap-segment");
+    // Clamped so an over-committed region still renders as a full bar.
+    seg.style.width = `${Math.min(100, (bytes / size) * 100)}%`;
+    seg.style.background = color;
+    seg.title = `${label}: ${formatSize(bytes)}${formatPercent(bytes, size)}`;
+    bar.append(seg);
+  }
+  // Overlaid on the whole bar rather than a segment: the used portion can be a sliver of a multi-GB region.
+  bar.append(el("span", "region-usage-label mono", `${used.toLocaleString()} B / ${size.toLocaleString()} B${formatPercent(used, size)}`));
+  return bar;
+}
+
+function renderUsageList(rows: [string, string][]): HTMLElement {
+  const list = el("dl", "region-usage-list");
+  for (const [term, value] of rows) list.append(el("dt", undefined, term), el("dd", "mono", value));
+  return list;
+}
+
+/** Which build output the code/data figures come from, with buttons to link, change or unlink it. */
+function renderElfControls(): HTMLElement {
+  const row = el("div", "region-usage-elf");
+  if (linkedElf) {
+    const built = new Date(linkedElf.mtime).toLocaleString();
+    const label = el("span", "muted", `Code & data from `);
+    label.append(el("span", "mono", linkedElf.fileName), document.createTextNode(` · built ${built}`));
+    label.title = linkedElf.path;
+    row.append(label);
+  } else if (linkedElfError) {
+    row.append(el("span", "status-error", linkedElfError));
+  } else {
+    row.append(el("span", "muted", "Code and data aren't counted here: their sizes come from the build. Link the ELF this script builds to see how much more stack or heap fits."));
+  }
+  const choose = el("button", "action-btn", linkedElf || linkedElfError ? "Change ELF…" : "Link build ELF…");
+  choose.onclick = () => post({ type: "choose-elf" });
+  row.append(choose);
+  if (linkedElf || linkedElfError) {
+    const clear = el("button", "action-btn", "Unlink");
+    clear.onclick = () => post({ type: "clear-elf" });
+    row.append(clear);
+  }
+  return row;
+}
+
+/** Stack/heap reserved in the selected region -- plus the build's code and data when an ELF is linked -- against that region's size, and how much more stack/heap still fits. */
 function renderRegionUsage(model: LinkerScript, regionName: string | null): HTMLElement {
   const panel = el("div", "region-usage");
   if (!regionName) return panel;
   const usage: RegionStackHeapUsage = summarizeRegionStackHeap(model, regionName);
+  const occupancy = linkedElf ? computeRegionOccupancy(model, regionName, linkedElf.sections) : undefined;
+  const hasStackHeap = usage.stack.length > 0 || usage.heap.length > 0;
 
-  panel.append(el("h3", "region-usage-title", `Stack & heap in ${regionName}`));
+  panel.append(el("h3", "region-usage-title", occupancy ? `Memory usage in ${regionName}` : `Stack & heap in ${regionName}`));
 
-  if (usage.stack.length === 0 && usage.heap.length === 0) {
+  if (occupancy) {
+    const { regionSize: size, codeDataBytes, scriptStackBytes, scriptHeapBytes, headroom } = occupancy;
+    const used = size - headroom;
+    const padding = used - codeDataBytes - scriptStackBytes - scriptHeapBytes;
+    panel.append(renderUsageBar([
+      ["Code & data", codeDataBytes, REGION_PALETTE[2]],
+      ["Stack", scriptStackBytes, REGION_PALETTE[0]],
+      ["Heap", scriptHeapBytes, REGION_PALETTE[1]],
+    ], used, size));
+
+    const rows: [string, string][] = [];
+    rows.push(["Code & data", `${formatSize(codeDataBytes)}${formatPercent(codeDataBytes, size)}`]);
+    if (usage.stack.length > 0 || scriptStackBytes > 0) rows.push([usage.stack.length > 1 ? `Stack (${usage.stack.length} stacks)` : "Stack", `${formatSize(scriptStackBytes)}${formatPercent(scriptStackBytes, size)}`]);
+    if (usage.heap.length > 0 || scriptHeapBytes > 0) rows.push([usage.heap.length > 1 ? `Heap (${usage.heap.length} heaps)` : "Heap", `${formatSize(scriptHeapBytes)}${formatPercent(scriptHeapBytes, size)}`]);
+    if (padding > 0) rows.push(["Alignment & gaps", formatSize(padding)]);
+    rows.push(["Total used", `${formatSize(used)}${formatPercent(used, size)}`]);
+    rows.push(["Region size", formatSize(size)]);
+    rows.push([headroom < 0 ? "Over by" : "Free for stack/heap", formatSize(Math.abs(headroom))]);
+    panel.append(renderUsageList(rows));
+
+    if (headroom < 0) {
+      panel.append(el("p", "status-error", `Code, data, stack and heap need ${formatSize(-headroom)} more than ${regionName} holds.`));
+    } else if (hasStackHeap) {
+      panel.append(el("p", "region-usage-headroom", `Up to ${formatSize(headroom)} more can go to stack and/or heap in ${regionName} (shared between them; later sections' alignment may take a little of it).`));
+    }
+    if (occupancy.draftDiffersFromBuild) {
+      panel.append(el("p", "muted", "Stack/heap sizes differ from the linked build; figures are adjusted for your edits. Rebuild to confirm."));
+    }
+    if (usage.hasUnknownSize) {
+      panel.append(el("p", "muted", "Some stack/heap sizes are not plain numbers, so these figures are approximate."));
+    }
+    panel.append(renderElfControls());
+    return panel;
+  }
+
+  if (!hasStackHeap) {
     panel.append(el("p", "muted", `No .stack or .heap section is placed in ${regionName}.`));
+    if (linkedElf && !occupancy) panel.append(el("p", "muted", `${regionName}'s origin or length isn't a plain number, so the build's usage can't be placed in it.`));
+    panel.append(renderElfControls());
     return panel;
   }
 
   const used = usage.stackBytes + usage.heapBytes;
   const size = usage.regionSize;
-  const percentOf = (bytes: number) => {
-    if (!size || size <= 0) return "";
-    const pct = (bytes / size) * 100;
-    return ` · ${pct > 0 && pct < 0.01 ? "<0.01" : pct < 1 ? pct.toFixed(2) : pct.toFixed(1)}%`;
-  };
-
   if (size !== undefined && size > 0) {
-    const bar = el("div", "stack-heap-bar region-usage-bar");
-    bar.setAttribute("aria-label", `${formatSize(used)} of ${formatSize(size)} used by stack and heap`);
-    const parts: [string, number, string][] = [
+    panel.append(renderUsageBar([
       ["Stack", usage.stackBytes, REGION_PALETTE[0]],
       ["Heap", usage.heapBytes, REGION_PALETTE[1]],
-    ];
-    for (const [label, bytes, color] of parts) {
-      if (bytes <= 0) continue;
-      const seg = el("div", "stack-heap-segment");
-      // Clamped so an over-committed region still renders as a full bar.
-      seg.style.width = `${Math.min(100, (bytes / size) * 100)}%`;
-      seg.style.background = color;
-      seg.title = `${label}: ${formatSize(bytes)}${percentOf(bytes)}`;
-      bar.append(seg);
-    }
-    // Overlaid on the whole bar rather than a segment: the used portion can be a sliver of a multi-GB region.
-    bar.append(el("span", "region-usage-label mono", `${used.toLocaleString()} B / ${size.toLocaleString()} B${percentOf(used)}`));
-    panel.append(bar);
+    ], used, size));
   }
 
   const rows: [string, string][] = [];
-  if (usage.stack.length > 0) rows.push([usage.stack.length > 1 ? `Stack (${usage.stack.length} stacks)` : "Stack", `${formatSize(usage.stackBytes)}${percentOf(usage.stackBytes)}`]);
-  if (usage.heap.length > 0) rows.push([usage.heap.length > 1 ? `Heap (${usage.heap.length} heaps)` : "Heap", `${formatSize(usage.heapBytes)}${percentOf(usage.heapBytes)}`]);
-  rows.push(["Total used", `${formatSize(used)}${percentOf(used)}`]);
+  if (usage.stack.length > 0) rows.push([usage.stack.length > 1 ? `Stack (${usage.stack.length} stacks)` : "Stack", `${formatSize(usage.stackBytes)}${formatPercent(usage.stackBytes, size)}`]);
+  if (usage.heap.length > 0) rows.push([usage.heap.length > 1 ? `Heap (${usage.heap.length} heaps)` : "Heap", `${formatSize(usage.heapBytes)}${formatPercent(usage.heapBytes, size)}`]);
+  rows.push(["Total used", `${formatSize(used)}${formatPercent(used, size)}`]);
   if (size !== undefined) {
     rows.push(["Region size", formatSize(size)]);
-    rows.push([used > size ? "Over by" : "Remaining", formatSize(Math.abs(size - used))]);
+    rows.push([used > size ? "Over by" : "Remaining (excl. code & data)", formatSize(Math.abs(size - used))]);
   }
-
-  const list = el("dl", "region-usage-list");
-  for (const [term, value] of rows) {
-    list.append(el("dt", undefined, term), el("dd", "mono", value));
-  }
-  panel.append(list);
+  panel.append(renderUsageList(rows));
 
   if (usage.hasUnknownSize) {
     panel.append(el("p", "muted", "Some stack/heap sizes are not plain numbers, so the totals above are a lower bound."));
@@ -595,6 +676,7 @@ function renderRegionUsage(model: LinkerScript, regionName: string | null): HTML
   if (size !== undefined && used > size) {
     panel.append(el("p", "status-error", `Stack and heap reserve more than ${regionName} can hold.`));
   }
+  panel.append(renderElfControls());
   return panel;
 }
 

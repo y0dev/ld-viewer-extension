@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.9 - 2026-12-07
+
+### Added
+
+- Link a build's ELF output to a linker script ("Link build ELF…" in the memory usage panel) to count code and data, not only stack and heap. The panel then shows code & data, stack, heap, alignment gaps, and how much more stack and/or heap still fits in the region: the free space after the last section, counting load images placed with `AT>`. Unsaved stack/heap edits adjust the figure right away. The ELF is remembered per script and re-read whenever it is rebuilt.
+
 ## 0.2.8 - 2026-10-27
 
 ### Changed

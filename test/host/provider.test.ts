@@ -15,6 +15,7 @@ describe("extension host save protocol", () => {
   let messages: { type: string; text?: string; error?: string }[];
   let options: { localResourceRoots: string[] };
   let html: string;
+  let stored: Map<string, unknown>;
   beforeEach(async () => {
     text = "original";
     applySuccess = saveSuccess = true;
@@ -45,7 +46,12 @@ describe("extension host save protocol", () => {
     }, onDidDispose: () => disposable };
     const document = { uri: { toString: () => "file:///script.ld" }, getText: () => text,
       positionAt: (offset: number) => offset, save: async () => { saves++; return saveSuccess; } };
-    const provider = new module.exports.LinkerScriptEditorProvider!({ extensionUri: "/extension" });
+    stored = new Map();
+    const workspaceState = {
+      get: (key: string, fallback?: unknown) => stored.has(key) ? stored.get(key) : fallback,
+      update: async (key: string, value: unknown) => { if (value === undefined) stored.delete(key); else stored.set(key, value); },
+    };
+    const provider = new module.exports.LinkerScriptEditorProvider!({ extensionUri: "/extension", workspaceState });
     await provider.resolveCustomTextEditor(document, panel);
     options = panel.webview.options as typeof options;
     html = panel.webview.html;
@@ -88,6 +94,10 @@ describe("extension host save protocol", () => {
     await receive({ type: "save", text: "draft", baseText: "original" });
     assert.strictEqual(messages[messages.length - 1].error, undefined);
     assert.strictEqual(saves, 2);
+  });
+  it("tells a ready webview that no ELF is linked yet", async () => {
+    await receive({ type: "ready" });
+    assert.deepStrictEqual(JSON.parse(JSON.stringify(messages.filter((m) => m.type === "elf"))), [{ type: "elf", elf: null }]);
   });
   it("limits webview resources and preserves restrictive CSP", () => {
     assert.deepStrictEqual(Array.from(options.localResourceRoots), ["/extension/dist", "/extension/media"]);

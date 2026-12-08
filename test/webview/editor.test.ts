@@ -3,6 +3,7 @@ import * as path from "path";
 import { readFileSync } from "fs";
 import { buildSync } from "esbuild";
 import { chromium, type Browser, type Page } from "playwright-core";
+import { parseElf } from "../../src/core/elf";
 
 const source = "MEMORY { ram (rw) : ORIGIN = 0x20000000, LENGTH = 4K }\nSECTIONS { .data : { *(.data) } > ram }";
 const bundle = buildSync({ entryPoints: [path.resolve("src/webview/main.ts")], bundle: true, write: false, platform: "browser" }).outputFiles[0].text;
@@ -54,6 +55,31 @@ describe("Studio browser workflow", function () {
       assert.strictEqual(await page.getByRole("textbox", { name: "Linker script source" }).inputValue(), original);
     });
   }
+  it("counts the linked ELF's code/data and shows how much more stack/heap fits", async () => {
+    await update(readFileSync("examples/mpfs-lim.ld", "utf8"));
+    assert.ok(await page.getByText("Remaining (excl. code & data)").isVisible());
+    await page.getByRole("button", { name: "Link build ELF…", exact: true }).click();
+    let sent = await page.evaluate(() => (window as unknown as { sent: { type: string }[] }).sent);
+    assert.ok(sent.some((m) => m.type === "choose-elf"));
+
+    const sections = parseElf(readFileSync("fixtures/elf/mpfs-lim.elf")).sections;
+    const elf = { path: "/build/mpfs-lim.elf", fileName: "mpfs-lim.elf", mtime: 0, sections };
+    await page.evaluate((elf) => window.dispatchEvent(new MessageEvent("message", { data: { type: "elf", elf } })), elf);
+    assert.ok(await page.getByText("Memory usage in l2lim").isVisible());
+    const headroom = (0x08040000 - 0x0800f000).toLocaleString();
+    assert.ok(await page.getByText(`Up to ${headroom}`).isVisible());
+
+    // Growing the heap by 16K takes it straight out of the headroom.
+    const heapInput = page.locator(".stack-heap-grid input").first();
+    await heapInput.fill("24k");
+    await heapInput.blur();
+    assert.ok(await page.getByText(`Up to ${(0x08040000 - 0x0800f000 - 16 * 1024).toLocaleString()}`).isVisible());
+    assert.ok(await page.getByText("Rebuild to confirm", { exact: false }).isVisible());
+
+    await page.getByRole("button", { name: "Unlink", exact: true }).click();
+    sent = await page.evaluate(() => (window as unknown as { sent: { type: string }[] }).sent);
+    assert.ok(sent.some((m) => m.type === "clear-elf"));
+  });
   it("loads external updates into a clean editor", async () => {
     await update(source.replace("4K", "8K"));
     assert.strictEqual(await page.getByRole("textbox", { name: "Memory region ram length" }).inputValue(), "8K");
