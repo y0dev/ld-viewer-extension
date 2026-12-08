@@ -25,6 +25,7 @@ import {
 } from "../core/edits";
 import { RegionStackHeapUsage, StackHeapField, detectStackHeap, summarizeRegionStackHeap, updateStackHeapSize } from "../core/stackHeap";
 import { computeRegionOccupancy } from "../core/occupancy";
+import { evalSimpleArithmetic } from "../core/expr";
 import { HostElfMessage, HostMessage, WebviewMessage } from "../shared/messages";
 
 declare function acquireVsCodeApi(): { postMessage(message: unknown): void; setState(s: unknown): void; getState(): unknown };
@@ -70,6 +71,10 @@ let selectedRegionName: string | null = null;
 let linkedElf: HostElfMessage["elf"] = null;
 let linkedElfError: string | undefined;
 
+// User-entered code & data size per region (raw text such as "32K"), stored
+// by the host per script; stands in for the build until an ELF is linked.
+let codeDataEstimates: Record<string, string> = {};
+
 const root = document.getElementById("root")!;
 
 function isDirty(): boolean {
@@ -85,6 +90,11 @@ function reparse(): void {
 
 window.addEventListener("message", (event: MessageEvent<HostMessage>) => {
   const msg = event.data;
+  if (msg.type === "estimates") {
+    codeDataEstimates = msg.estimates;
+    if (receivedFirstUpdate) render();
+    return;
+  }
   if (msg.type === "elf") {
     linkedElf = msg.elf;
     linkedElfError = msg.error;
@@ -574,8 +584,34 @@ function renderUsageList(rows: [string, string][]): HTMLElement {
   return list;
 }
 
+/** Code & data size the user expects in a region, used for headroom until a build's ELF is linked. */
+function renderEstimateField(regionName: string): HTMLElement {
+  const wrap = el("div", "region-usage-estimate");
+  const label = `Code & data estimate for ${regionName}`;
+  wrap.append(el("span", "region-usage-estimate-label", "Code & data estimate"));
+  const input = el("input", "cell-input hex-input mono") as HTMLInputElement;
+  input.value = codeDataEstimates[regionName] ?? "";
+  input.placeholder = "e.g. 32K";
+  input.setAttribute("aria-label", label);
+  input.onchange = () => {
+    const value = input.value.trim();
+    if (value && evalSimpleArithmetic(value) === undefined) {
+      showTransientError(`"${value}" isn't a size. Use a number such as 32K, 0x8000 or 4096.`);
+      input.value = codeDataEstimates[regionName] ?? "";
+      return;
+    }
+    if (value) codeDataEstimates[regionName] = value;
+    else delete codeDataEstimates[regionName];
+    post({ type: "set-estimate", region: regionName, value });
+    render();
+  };
+  wrap.append(input);
+  wrap.append(el("span", "muted", "Your expected .text, .rodata, .data and .bss in this region, e.g. from a similar project's map file. Saved with this workspace, not in the script; a linked ELF replaces it."));
+  return wrap;
+}
+
 /** Which build output the code/data figures come from, with buttons to link, change or unlink it. */
-function renderElfControls(): HTMLElement {
+function renderElfControls(hasEstimate = false): HTMLElement {
   const row = el("div", "region-usage-elf");
   if (linkedElf) {
     const built = new Date(linkedElf.mtime).toLocaleString();
@@ -585,6 +621,8 @@ function renderElfControls(): HTMLElement {
     row.append(label);
   } else if (linkedElfError) {
     row.append(el("span", "status-error", linkedElfError));
+  } else if (hasEstimate) {
+    row.append(el("span", "muted", "Link the ELF this script builds for exact code & data sizes."));
   } else {
     row.append(el("span", "muted", "Code and data aren't counted here: their sizes come from the build. Link the ELF this script builds to see how much more stack or heap fits."));
   }
@@ -607,7 +645,8 @@ function renderRegionUsage(model: LinkerScript, regionName: string | null): HTML
   const occupancy = linkedElf ? computeRegionOccupancy(model, regionName, linkedElf.sections) : undefined;
   const hasStackHeap = usage.stack.length > 0 || usage.heap.length > 0;
 
-  panel.append(el("h3", "region-usage-title", occupancy ? `Memory usage in ${regionName}` : `Stack & heap in ${regionName}`));
+  const hasEstimate = !occupancy && hasStackHeap && codeDataEstimates[regionName] !== undefined;
+  panel.append(el("h3", "region-usage-title", occupancy || hasEstimate ? `Memory usage in ${regionName}` : `Stack & heap in ${regionName}`));
 
   if (occupancy) {
     const { regionSize: size, codeDataBytes, scriptStackBytes, scriptHeapBytes, headroom } = occupancy;
@@ -651,32 +690,42 @@ function renderRegionUsage(model: LinkerScript, regionName: string | null): HTML
     return panel;
   }
 
-  const used = usage.stackBytes + usage.heapBytes;
+  const estimate = codeDataEstimates[regionName] !== undefined ? evalSimpleArithmetic(codeDataEstimates[regionName]) : undefined;
+  const codeData = estimate ?? 0;
+  const used = codeData + usage.stackBytes + usage.heapBytes;
   const size = usage.regionSize;
   if (size !== undefined && size > 0) {
     panel.append(renderUsageBar([
+      ["Code & data (estimate)", codeData, REGION_PALETTE[2]],
       ["Stack", usage.stackBytes, REGION_PALETTE[0]],
       ["Heap", usage.heapBytes, REGION_PALETTE[1]],
     ], used, size));
   }
 
   const rows: [string, string][] = [];
+  if (estimate !== undefined) rows.push(["Code & data (estimate)", `${formatSize(codeData)}${formatPercent(codeData, size)}`]);
   if (usage.stack.length > 0) rows.push([usage.stack.length > 1 ? `Stack (${usage.stack.length} stacks)` : "Stack", `${formatSize(usage.stackBytes)}${formatPercent(usage.stackBytes, size)}`]);
   if (usage.heap.length > 0) rows.push([usage.heap.length > 1 ? `Heap (${usage.heap.length} heaps)` : "Heap", `${formatSize(usage.heapBytes)}${formatPercent(usage.heapBytes, size)}`]);
   rows.push(["Total used", `${formatSize(used)}${formatPercent(used, size)}`]);
   if (size !== undefined) {
     rows.push(["Region size", formatSize(size)]);
-    rows.push([used > size ? "Over by" : "Remaining (excl. code & data)", formatSize(Math.abs(size - used))]);
+    rows.push([used > size ? "Over by" : estimate !== undefined ? "Free for stack/heap (est.)" : "Remaining (excl. code & data)", formatSize(Math.abs(size - used))]);
   }
   panel.append(renderUsageList(rows));
+  panel.append(renderEstimateField(regionName));
 
+  if (size !== undefined && estimate !== undefined && used <= size) {
+    panel.append(el("p", "region-usage-headroom", `About ${formatSize(size - used)} more can go to stack and/or heap in ${regionName}, based on your code & data estimate (alignment padding isn't counted).`));
+  }
   if (usage.hasUnknownSize) {
     panel.append(el("p", "muted", "Some stack/heap sizes are not plain numbers, so the totals above are a lower bound."));
   }
   if (size !== undefined && used > size) {
-    panel.append(el("p", "status-error", `Stack and heap reserve more than ${regionName} can hold.`));
+    panel.append(el("p", "status-error", estimate !== undefined
+      ? `Your code & data estimate plus stack and heap is more than ${regionName} can hold.`
+      : `Stack and heap reserve more than ${regionName} can hold.`));
   }
-  panel.append(renderElfControls());
+  panel.append(renderElfControls(estimate !== undefined));
   return panel;
 }
 

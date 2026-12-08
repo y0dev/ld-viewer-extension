@@ -80,6 +80,35 @@ describe("Studio browser workflow", function () {
     sent = await page.evaluate(() => (window as unknown as { sent: { type: string }[] }).sent);
     assert.ok(sent.some((m) => m.type === "clear-elf"));
   });
+  it("uses a code & data estimate for headroom until an ELF is linked", async () => {
+    await update(readFileSync("examples/mpfs-lim.ld", "utf8"));
+    const input = page.getByRole("textbox", { name: "Code & data estimate for l2lim" });
+    await input.fill("not a size");
+    await input.blur();
+    assert.ok(await page.getByText("isn't a size", { exact: false }).isVisible());
+    assert.strictEqual(await input.inputValue(), "");
+
+    await input.fill("64K");
+    await input.blur();
+    let sent = await page.evaluate(() => (window as unknown as { sent: { type: string; region?: string; value?: string }[] }).sent);
+    assert.deepStrictEqual(sent.filter((m) => m.type === "set-estimate"), [{ type: "set-estimate", region: "l2lim", value: "64K" }]);
+    // 256K region - 64K estimate - 40K stacks - 8K heap
+    assert.ok(await page.getByText(`About ${(144 * 1024).toLocaleString()}`, { exact: false }).isVisible());
+    assert.ok(await page.getByText("Free for stack/heap (est.)").isVisible());
+
+    await input.fill("250K");
+    await input.blur();
+    assert.ok(await page.getByText("Your code & data estimate plus stack and heap", { exact: false }).isVisible());
+
+    // A stored estimate restored by the host is shown; a linked ELF supersedes it.
+    await page.evaluate(() => window.dispatchEvent(new MessageEvent("message", { data: { type: "estimates", estimates: { l2lim: "16K" } } })));
+    assert.strictEqual(await page.getByRole("textbox", { name: "Code & data estimate for l2lim" }).inputValue(), "16K");
+    const sections = parseElf(readFileSync("fixtures/elf/mpfs-lim.elf")).sections;
+    await page.evaluate((elf) => window.dispatchEvent(new MessageEvent("message", { data: { type: "elf", elf } })), { path: "/b/x.elf", fileName: "x.elf", mtime: 0, sections });
+    assert.strictEqual(await page.getByRole("textbox", { name: "Code & data estimate for l2lim" }).count(), 0);
+    sent = await page.evaluate(() => (window as unknown as { sent: { type: string }[] }).sent);
+    assert.strictEqual(sent.filter((m) => m.type === "set-estimate").length, 2);
+  });
   it("loads external updates into a clean editor", async () => {
     await update(source.replace("4K", "8K"));
     assert.strictEqual(await page.getByRole("textbox", { name: "Memory region ram length" }).inputValue(), "8K");

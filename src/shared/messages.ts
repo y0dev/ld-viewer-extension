@@ -41,7 +41,13 @@ export interface HostElfMessage {
   error?: string;
 }
 
-export type HostMessage = HostUpdateMessage | HostSaveResultMessage | HostElfMessage;
+/** Per-region code & data size estimates (raw text, e.g. "32K"), keyed by MEMORY region name. Used for headroom before there's a build to link. */
+export interface HostEstimatesMessage {
+  type: "estimates";
+  estimates: Record<string, string>;
+}
+
+export type HostMessage = HostUpdateMessage | HostSaveResultMessage | HostElfMessage | HostEstimatesMessage;
 
 export interface WebviewReadyMessage {
   type: "ready";
@@ -63,4 +69,11 @@ export interface WebviewClearElfMessage {
   type: "clear-elf";
 }
 
-export type WebviewMessage = WebviewReadyMessage | WebviewSaveMessage | WebviewChooseElfMessage | WebviewClearElfMessage;
+/** Remember (or, with an empty value, forget) one region's code & data estimate. */
+export interface WebviewSetEstimateMessage {
+  type: "set-estimate";
+  region: string;
+  value: string;
+}
+
+export type WebviewMessage = WebviewReadyMessage | WebviewSaveMessage | WebviewChooseElfMessage | WebviewClearElfMessage | WebviewSetEstimateMessage;

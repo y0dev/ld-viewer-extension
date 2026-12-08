@@ -61,13 +61,27 @@ export class LinkerScriptEditorProvider implements vscode.CustomTextEditorProvid
     });
 
     const elf = new LinkedElf(this.context, document.uri, (m) => postMessage(panel, m));
+    // Code & data size estimates per region, for headroom before a first
+    // build. Kept in workspace state rather than the script, so the vendor
+    // file is never touched.
+    const estimatesKey = `linkerScriptStudio.estimates:${document.uri.toString()}`;
+    const getEstimates = () => ({ ...this.context.workspaceState.get<Record<string, string>>(estimatesKey, {}) });
 
     let saving = false;
     const messageSub = panel.webview.onDidReceiveMessage(async (message: unknown) => {
       if (!message || typeof message !== "object" || !("type" in message)) return;
       if (message.type === "ready") {
         postUpdate();
+        postMessage(panel, { type: "estimates", estimates: getEstimates() });
         await elf.restore();
+        return;
+      }
+      if (message.type === "set-estimate" && "region" in message && typeof message.region === "string" &&
+          "value" in message && typeof message.value === "string") {
+        const estimates = getEstimates();
+        if (message.value.trim()) estimates[message.region] = message.value.trim();
+        else delete estimates[message.region];
+        await this.context.workspaceState.update(estimatesKey, Object.keys(estimates).length > 0 ? estimates : undefined);
         return;
       }
       if (message.type === "choose-elf") {

@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.2.10 - 2026-12-07
+
+### Added
+
+- Before there's a build to link, enter a code & data estimate for a region (e.g. `32K`) to see roughly how much more stack and/or heap fits. Estimates are saved per script in workspace state, never in the linker script, and a linked ELF replaces them.
+
 ## 0.2.9 - 2026-12-07
 
 ### Added

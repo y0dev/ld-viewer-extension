@@ -99,6 +99,15 @@ describe("extension host save protocol", () => {
     await receive({ type: "ready" });
     assert.deepStrictEqual(JSON.parse(JSON.stringify(messages.filter((m) => m.type === "elf"))), [{ type: "elf", elf: null }]);
   });
+  it("remembers per-region code & data estimates and sends them to a ready webview", async () => {
+    await receive({ type: "set-estimate", region: "l2lim", value: " 32K " });
+    await receive({ type: "set-estimate", region: "ddr", value: "1M" });
+    await receive({ type: "set-estimate", region: "ddr", value: "" });
+    await receive({ type: "set-estimate", region: 7, value: "1K" });
+    await receive({ type: "ready" });
+    const sent = JSON.parse(JSON.stringify(messages.filter((m) => m.type === "estimates")));
+    assert.deepStrictEqual(sent, [{ type: "estimates", estimates: { l2lim: "32K" } }]);
+  });
   it("limits webview resources and preserves restrictive CSP", () => {
     assert.deepStrictEqual(Array.from(options.localResourceRoots), ["/extension/dist", "/extension/media"]);
     assert.ok(html.includes("default-src 'none'"));

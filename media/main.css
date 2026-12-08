@@ -780,3 +780,19 @@ table.mapping-table {
   padding: 2px 10px;
 }
 
+.region-usage-estimate {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin-top: 10px;
+  font-size: 12px;
+}
+
+.region-usage-estimate-label {
+  font-weight: 600;
+}
+
+.region-usage-estimate .cell-input {
+  width: 110px;
+}
